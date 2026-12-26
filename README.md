@@ -2,7 +2,7 @@
 
 ## Link to Streamlit Dashboard
 
-https://shmas-smart-hospital-multi-agent-system-sqvzzjaoc86wwlrzepzmbr.streamlit.app/
+https://smarthospitalmultiagent-8ygybxftlyzanh8z34bk72.streamlit.app
 
 ## Setup
 
