@@ -41,6 +41,13 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 APP_TIMEZONE = "America/New_York"
 
 DEPARTMENTS = ["Cardiology", "Pediatrics", "Neurology", "Dentist"]
+# Stated explicitly because real triage scales such as ESI run the other way (1 = most urgent).
+TRIAGE_SCALE = """Triage scale for this hospital (5 is the MOST severe, 1 is the least severe):
+        5 = life-threatening, needs care immediately
+        4 = very urgent
+        3 = urgent
+        2 = less urgent
+        1 = minor or routine"""
 ROOM_TYPES = ["Emergency", "ICU", "Ward", "Normal"]
 MOOD_EMOJI = {"calm": "😌", "frustrated": "😖", "anxious": "😥",
               "stressed": "😧", "confused": "😵‍💫", "panicked": "🫨"}
@@ -175,7 +182,7 @@ def release_room(room_number):
 # LLM helpers
 # ---------------------------------------------------------------------------
 def create_llm():
-    return ChatGroq(api_key=GROQ_API_KEY, model_name=GROQ_MODEL)
+    return ChatGroq(api_key=GROQ_API_KEY, model_name=GROQ_MODEL, temperature=0)
 
 
 def extract_json_object(text, required_keys):
@@ -229,7 +236,10 @@ class Patient:
         self.treatment_end_time = None
 
     def calculate_priority(self):
-        triage_weight = 10
+        # 100 points per level, while everything below adds at most 88, so a less severe
+        # patient can never outrank a more severe one. The rest only orders patients
+        # within the same level.
+        triage_weight = 100
         triage_score = (self.triage_level or 0) * triage_weight
         
         if self.age >= 50:
@@ -246,9 +256,9 @@ class Patient:
         hr_dev = max(hr - 100, 60 - hr, 0)
         bp_sys_dev = abs(bp_sys - 120) if bp_sys > 140 or bp_sys < 90 else 0
         bp_dia_dev = abs(bp_dia - 80) if bp_dia > 90 or bp_dia < 60 else 0
-        vital_score = (hr_dev + bp_sys_dev + bp_dia_dev) * 0.7
+        vital_score = min((hr_dev + bp_sys_dev + bp_dia_dev) * 0.7, 60)
         
-        duration_score = self.symptom_duration * 0.2
+        duration_score = min(self.symptom_duration * 0.2, 20)
         
         self.priority_score = round(triage_score + age_score + vital_score + duration_score, 1)
 
@@ -374,6 +384,7 @@ class EmergencyTriageAgent:
         - Mood: {patient.mood}
         - Age: {patient.age}
         - Duration: {patient.symptom_duration}h
+        {TRIAGE_SCALE}
         Return JSON: {{"triage_level": number, "department": "string"}}
         return value of department should be in {DEPARTMENTS}"""
         
@@ -524,6 +535,18 @@ class ConflictResolverAgent:
             patient.assigned_bed = None
             debug("Reverted the allocated bed...")
 
+    def _discard_registration(self, state):
+        """Forget a patient who was neither admitted nor queued, so the same email can be retried."""
+        try:
+            with db_transaction() as cursor:
+                cursor.execute("""
+                    DELETE FROM patient_info p WHERE p.patient_id = %s
+                    AND NOT EXISTS (SELECT 1 FROM ongoing_cases oc WHERE oc.patient_id = p.patient_id)
+                    AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.patient_id = p.patient_id);
+                """, (state["cache"]["patient_id"],))
+        except Exception as e:
+            logger.error("Discarding the registration failed: %s", type(e).__name__)
+
     def _queue_patient(self, state, room_type):
         patient = state["patient"]
         with db_transaction() as cursor:
@@ -576,9 +599,10 @@ class ConflictResolverAgent:
                 state["logs"].append(f"[{get_current_time_with_ms()}] {self.__class__.__name__} : No beds available at this moment. Queuing the application.")
                 state["status"]["ConflictResolver"] = "Queued"
             else:
-                debug("There's a conflict!! No bed or doctor available at this moment. Please try at nearby hospitals...")
-                state["logs"].append(f"[{get_current_time_with_ms()}] {self.__class__.__name__} : No beds and doctors available at this moment. Please try at nearby hospitals.")
-                state["status"]["ConflictResolver"] = "Failed"
+                debug("There's a conflict!! No bed or doctor available at this moment. Queuing the admission form...")
+                self._queue_patient(state, patient.bed_priority[0])
+                state["logs"].append(f"[{get_current_time_with_ms()}] {self.__class__.__name__} : No beds or doctors available at this moment. Queuing the application.")
+                state["status"]["ConflictResolver"] = "Queued"
         except Exception as e:
             logger.error("Conflict resolution failed: %s", type(e).__name__)
             try:
@@ -587,5 +611,7 @@ class ConflictResolverAgent:
                 logger.error("Releasing resources failed: %s", type(release_error).__name__)
             state["logs"].append(f"[{get_current_time_with_ms()}] {self.__class__.__name__} : Error finalizing the admission. Allocated resources were released.")
             state["status"]["ConflictResolver"] = "Failed"
+        if state["status"]["ConflictResolver"] == "Failed":
+            self._discard_registration(state)
         debug(f"Exiting {self.__class__.__name__} call...")
         return state
